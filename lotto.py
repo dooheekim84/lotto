@@ -4,7 +4,7 @@
 주의: 로또는 매 회차 독립 추첨이라 어떤 조합도 당첨 확률은 동일합니다(1/8,145,060).
 이 프로그램은 '통계적으로 그럴듯한' 번호를 재미로 뽑아 주는 용도입니다.
 """
-import json, os, random, sys, urllib.parse, urllib.request
+import json, os, random, sys, time, urllib.parse, urllib.request
 from collections import Counter
 from itertools import combinations
 
@@ -140,17 +140,129 @@ def send_notification(text):
         print("[info] 알림 설정이 없어 화면에만 출력합니다.")
 
 
-def main():
+PICKS = "picks.json"        # 금요일에 뽑은 이번 주 추천 번호
+LOG = "results_log.json"    # 주별 결과 기록
+PRICE = 1000                # 1게임 가격
+FIXED = {4: 50000, 5: 5000}  # 4·5등은 고정 당첨금
+RANK_NAME = {1: "1등", 2: "2등", 3: "3등", 4: "4등", 5: "5등"}
+
+
+def read_json(path, default):
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    return default
+
+
+def write_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+
+
+def fetch_draw(n):
+    """n회차 당첨번호+보너스. 아직 없으면 None."""
+    try:
+        d = json.loads(http_get(DH_URL.format(n)))
+        if d.get("returnValue") == "success":
+            return {"numbers": sorted(d[f"drwtNo{i}"] for i in range(1, 7)),
+                    "bonus": d.get("bnusNo")}
+    except Exception:
+        pass
+    try:
+        for d in json.loads(http_get(SOURCES[0])):
+            if int(d.get("draw_no") or d.get("drwNo") or 0) == n:
+                nums = d.get("numbers") or [d.get(f"drwtNo{i}") for i in range(1, 7)]
+                return {"numbers": sorted(int(x) for x in nums[:6]),
+                        "bonus": d.get("bonus_no") or d.get("bnusNo")}
+    except Exception:
+        pass
+    return None
+
+
+def rank_of(game, win, bonus):
+    m = len(set(game) & set(win))
+    if m == 6:
+        return m, 1
+    if m == 5:
+        if bonus is None:
+            return m, "2/3"
+        return m, 2 if bonus in game else 3
+    return m, {4: 4, 3: 5}.get(m, 0)
+
+
+def do_pick():
     hist = fetch_history()
-    games, total = make_games(hist)
-    last = max(hist)
-    lines = [f"🎱 이번 주 로또 추천 ({last}회까지 {total}회차 분석 / 제{last + 1}회용)", ""]
-    for i, g in enumerate("ABCDE"[:len(games)]):
-        lines.append(f"{i and ' ' or ''}{'ABCDE'[i]}  " + "  ".join(f"{n:02d}" for n in games[i]))
-    lines += ["", "※ 로또는 매회 독립 추첨이라 모든 조합의 당첨 확률은 동일합니다. 재미로만 참고하세요."]
+    target = max(hist) + 1
+    picks = read_json(PICKS, {})
+    if picks.get("round") == target:      # 같은 회차는 다시 뽑지 않고 그대로 재전송
+        games = [tuple(g) for g in picks["games"]]
+    else:
+        games = make_games(hist)[0]
+        write_json(PICKS, {"round": target, "games": games})
+    lines = [f"🎱 이번 주 로또 추천 (제{target}회 / {len(hist)}회차 분석)", ""]
+    for i, g in enumerate(games):
+        lines.append("ABCDE"[i] + "  " + "  ".join(f"{n:02d}" for n in g))
+    lines += ["", "토요일 저녁에 결과를 알려 드릴게요.",
+              "※ 모든 조합의 당첨 확률은 동일합니다. 재미로만 참고하세요."]
     msg = "\n".join(lines)
     print(msg)
     send_notification(msg)
+
+
+def do_check():
+    picks = read_json(PICKS, {})
+    if not picks:
+        send_notification("저장된 추천 번호가 없어 결과를 확인할 수 없습니다.")
+        return
+    n = picks["round"]
+    log = read_json(LOG, [])
+    if any(r["round"] == n for r in log):
+        print("이미 결과를 보낸 회차입니다.")
+        return
+    draw = None
+    for attempt in range(7):               # 추첨 직후엔 데이터가 늦을 수 있어 최대 약 1시간 재시도
+        draw = fetch_draw(n)
+        if draw:
+            break
+        print(f"[info] {n}회 결과 아직 없음, 재시도 {attempt + 1}/7")
+        time.sleep(600)
+    if not draw:
+        send_notification(f"제{n}회 당첨번호를 아직 가져오지 못했어요. 동행복권에서 직접 확인해 주세요.")
+        return
+
+    win, bonus = draw["numbers"], draw["bonus"]
+    head = "  ".join(f"{x:02d}" for x in win) + (f" + {bonus:02d}" if bonus else "")
+    lines = [f"🎯 제{n}회 결과", f"당첨번호  {head}", ""]
+    won, ranks = 0, []
+    for i, g in enumerate(picks["games"]):
+        m, r = rank_of(g, win, bonus)
+        nums = "  ".join(f"[{x:02d}]" if x in win else f" {x:02d} " for x in g)
+        if r == 0:
+            res = f"{m}개 일치 · 낙첨"
+        elif r == "2/3":
+            res = "5개 일치 · 2등 또는 3등 🎉 (보너스 확인 필요)"
+        else:
+            amt = f" ({FIXED[r]:,}원)" if r in FIXED else " (당첨금은 동행복권에서 확인)"
+            res = f"{m}개 일치 · {RANK_NAME[r]} 🎉{amt}"
+            won += FIXED.get(r, 0)
+        ranks.append(r)
+        lines.append(f"{'ABCDE'[i]} {nums} → {res}")
+    spent = PRICE * len(picks["games"])
+    log.append({"round": n, "spent": spent, "won": won, "ranks": ranks})
+    write_json(LOG, log)
+    tot_spent = sum(r["spent"] for r in log)
+    tot_won = sum(r["won"] for r in log)
+    lines += ["", f"이번 주: 구매 {spent:,}원 / 확정 당첨금 {won:,}원",
+              f"누적 {len(log)}주: 구매 {tot_spent:,}원 / 확정 당첨금 {tot_won:,}원",
+              "(확정 당첨금은 4·5등만 집계, 1~3등은 별도 확인)"]
+    msg = "\n".join(lines)
+    print(msg)
+    send_notification(msg)
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "pick"
+    do_check() if mode == "check" else do_pick()
 
 
 if __name__ == "__main__":
